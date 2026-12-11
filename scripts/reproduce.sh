@@ -12,7 +12,17 @@ NONCE="$(date +%s)-$$-${RANDOM}"
 MARKER="lab-skim-marker-${NONCE}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+NEED_RESTORE=0
+cleanup() {
+  if [[ "$NEED_RESTORE" -eq 1 && -s "$TMP_DIR/original.js" ]]; then
+    curl -sS -o /dev/null -m 5 -X PUT \
+      -H "X-Admin-Token: ${DEFAULT_ADMIN_TOKEN}" \
+      --data-binary @"$TMP_DIR/original.js" \
+      "${BASE_URL}/admin/api/assets/checkout.js" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -38,6 +48,7 @@ curl -fsS -m 5 -o "$TMP_DIR/original.js" "${BASE_URL}/static/checkout.js"
 cp "$TMP_DIR/original.js" "$TMP_DIR/tampered.js"
 # 教材では実際に情報を送るコードは入れず、目印のコメントだけを足す
 printf '\n/* %s : injected by reproduce.sh (comment only, no exfiltration code) */\n' "$MARKER" >> "$TMP_DIR/tampered.js"
+NEED_RESTORE=1
 code="$(curl -sS -o "$TMP_DIR/put.json" -w '%{http_code}' -m 5 -X PUT \
   -H "X-Admin-Token: ${DEFAULT_ADMIN_TOKEN}" -H "Content-Type: application/javascript" \
   --data-binary @"$TMP_DIR/tampered.js" "${BASE_URL}/admin/api/assets/checkout.js")"
@@ -71,6 +82,7 @@ PY
 code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -X PUT -H "X-Admin-Token: ${DEFAULT_ADMIN_TOKEN}" \
   --data-binary @"$TMP_DIR/original.js" "${BASE_URL}/admin/api/assets/checkout.js")"
 [[ "$code" == "200" ]] || fail "could not restore checkout.js (HTTP ${code})"
+NEED_RESTORE=0
 
 echo "=== [3] Layer 3: no Content-Security-Policy limits where the payment page can send data ==="
 curl -sS -m 5 -D "$TMP_DIR/checkout_hdr.txt" -o /dev/null "${BASE_URL}/checkout"
