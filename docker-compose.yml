@@ -1,0 +1,43 @@
+name: jusnity-lab-d186-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_shop_app:lab_shop_app_demo_pass@db:5432/lab_shop
+      # 設定漏れ：管理APIのトークンが配布時の既定値のまま
+      LAB_ADMIN_TOKEN: lab-admin-default
+      LAB_ASSET_DIR: /srv/lab-assets
+    volumes:
+      - lab_assets:/srv/lab-assets
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # 決済画面のスクリプトを、管理APIが書き換えられる共有ボリュームから直接配信している
+      - lab_assets:/usr/share/nginx/lab-static:ro
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24360}:8080"
+
+volumes:
+  lab_assets:
