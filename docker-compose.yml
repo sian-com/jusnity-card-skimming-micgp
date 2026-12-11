@@ -1,4 +1,4 @@
-name: jusnity-lab-d186-main
+name: jusnity-lab-d186-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
       interval: 2s
@@ -19,25 +21,35 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_shop_app:lab_shop_app_demo_pass@db:5432/lab_shop
-      # 設定漏れ：管理APIのトークンが配布時の既定値のまま
-      LAB_ADMIN_TOKEN: lab-admin-default
       LAB_ASSET_DIR: /srv/lab-assets
+      # 修正（層1）：管理トークンは既定値を持たせず、起動ごとにアプリが乱数で作る（コンテナ内の 0600 ファイルにだけ置く）
     volumes:
       - lab_assets:/srv/lab-assets
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      # 決済画面のスクリプトを、管理APIが書き換えられる共有ボリュームから直接配信している
-      - lab_assets:/usr/share/nginx/lab-static:ro
+    # 修正（層2）：ゲートウェイは共有ボリュームを直接配信せず、照合を行うアプリ経由で配る
     depends_on:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-24360}:8080"
+    networks:
+      - frontend
 
 volumes:
   lab_assets:
+
+networks:
+  frontend:
+  backend:
+    internal: true

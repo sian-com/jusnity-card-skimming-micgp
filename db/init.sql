@@ -2,21 +2,22 @@
 CREATE ROLE lab_shop_app LOGIN PASSWORD 'lab_shop_app_demo_pass';
 
 CREATE TABLE lab_members (
-    member_id    SERIAL PRIMARY KEY,
-    email        TEXT NOT NULL UNIQUE,
-    display_name TEXT NOT NULL,
-    phone        TEXT,
-    address      TEXT,
-    -- 脆弱性：パスワードを平文のまま保存している
-    password     TEXT NOT NULL,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    member_id     SERIAL PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL,
+    phone         TEXT,
+    address       TEXT,
+    -- 修正（層4）：ソルト付き PBKDF2 のハッシュだけを保存する（形式 pbkdf2_sha256$<回数>$<salt>$<hash>）。
+    -- デモ会員の初期値は空にしておき、アプリの起動時にハッシュで入れる（平文を DB に置かない）
+    password_hash TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE lab_sessions (
     session_id SERIAL PRIMARY KEY,
     member_id  INTEGER NOT NULL REFERENCES lab_members(member_id),
-    -- 脆弱性：セッショントークンをそのまま保存している（DBが漏れるとそのまま使える）
-    token      TEXT NOT NULL UNIQUE,
+    -- 修正（層4）：トークンそのものではなく SHA-256 の値だけを保存する
+    token_hash CHAR(64) NOT NULL UNIQUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -28,9 +29,27 @@ CREATE TABLE lab_orders (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-INSERT INTO lab_members (email, display_name, phone, address, password) VALUES
-    ('yamada.taro@example.invalid', '山田 太郎', '090-0000-0011', '東京都サンプル区1-1-1', 'LabDemo-Yamada-01'),
-    ('sato.hanako@example.invalid', '佐藤 花子', '090-0000-0022', '東京都サンプル区2-2-2', 'LabDemo-Sato-02');
+-- 修正（層2）：決済画面に読み込ませてよいスクリプトの承認済みハッシュ
+CREATE TABLE lab_asset_approvals (
+    asset_name  TEXT PRIMARY KEY,
+    sri         TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    approved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 修正（層2）：承認済みハッシュと違う内容を見つけた記録（同じ内容は1回だけ記録する）
+CREATE TABLE lab_integrity_alerts (
+    alert_id     SERIAL PRIMARY KEY,
+    asset_name   TEXT NOT NULL,
+    expected_sri TEXT,
+    observed_sri TEXT NOT NULL,
+    detected_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (asset_name, observed_sri)
+);
+
+INSERT INTO lab_members (email, display_name, phone, address, password_hash) VALUES
+    ('yamada.taro@example.invalid', '山田 太郎', '090-0000-0011', '東京都サンプル区1-1-1', NULL),
+    ('sato.hanako@example.invalid', '佐藤 花子', '090-0000-0022', '東京都サンプル区2-2-2', NULL);
 
 INSERT INTO lab_orders (member_id, amount, card_last4) VALUES (1, 1980, '1111');
 
