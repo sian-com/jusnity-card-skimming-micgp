@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 
 import psycopg
@@ -25,9 +26,10 @@ ASSET_DIR = pathlib.Path(os.environ.get("LAB_ASSET_DIR", "/srv/lab-assets"))
 ASSET_NAMES = ("checkout.js",)
 ADMIN_TOKEN_FILE = pathlib.Path("/home/labapp/.lab_admin_token")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,120}$")
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
 NO_STORE = {"Cache-Control": "no-store"}
 INTEGRITY_FAILED = {"detail": "payment_page_integrity_failed"}
+ASSET_LOCK = threading.Lock()
 
 # 教材のデモ会員の初期パスワード。DB には平文で置かず、起動時にハッシュにして入れる
 DEMO_SEED_PASSWORDS = {
@@ -108,22 +110,37 @@ app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None
 def verified_asset(name: str) -> tuple[bytes | None, str | None]:
     """承認済みハッシュと一致したときだけ中身を返す。違えば記録して None を返す。"""
     path = ASSET_DIR / name
-    try:
-        data = path.read_bytes()
-        observed = sri_of(data)
-    except OSError:
-        data, observed = None, "missing"
-    with db() as conn:
-        row = conn.execute("SELECT sri FROM lab_asset_approvals WHERE asset_name = %s", (name,)).fetchone()
-        expected = row[0] if row else None
-        if data is not None and expected is not None and hmac.compare_digest(observed, expected):
-            return data, expected
-        conn.execute(
-            "INSERT INTO lab_integrity_alerts (asset_name, expected_sri, observed_sri) VALUES (%s, %s, %s) "
-            "ON CONFLICT (asset_name, observed_sri) DO NOTHING",
-            (name, expected, observed),
-        )
+    with ASSET_LOCK:
+        try:
+            data = path.read_bytes()
+            observed = sri_of(data)
+        except OSError:
+            data, observed = None, "missing"
+        with db() as conn:
+            row = conn.execute("SELECT sri FROM lab_asset_approvals WHERE asset_name = %s", (name,)).fetchone()
+            expected = row[0] if row else None
+            if data is not None and expected is not None and hmac.compare_digest(observed, expected):
+                return data, expected
+            conn.execute(
+                "INSERT INTO lab_integrity_alerts (asset_name, expected_sri, observed_sri) VALUES (%s, %s, %s) "
+                "ON CONFLICT (asset_name, observed_sri) DO NOTHING",
+                (name, expected, observed),
+            )
     return None, expected
+
+
+async def read_json_body(request: Request) -> tuple[dict | None, JSONResponse | None]:
+    """Content-Type が application/json であることを確認し、JSON オブジェクトを読む。"""
+    ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return None, JSONResponse({"detail": "unsupported_media_type"}, status_code=415)
+    try:
+        data = await request.json()
+    except Exception:
+        return None, JSONResponse({"detail": "invalid_json"}, status_code=400)
+    if not isinstance(data, dict):
+        return None, JSONResponse({"detail": "invalid_json"}, status_code=400)
+    return data, None
 
 
 def page(title: str, body: str, status: int = 200) -> HTMLResponse:
@@ -189,10 +206,9 @@ async def api_checkout(request: Request):
     data_ok, _ = verified_asset("checkout.js")
     if data_ok is None:
         return JSONResponse(INTEGRITY_FAILED, status_code=503, headers=NO_STORE)
-    try:
-        data = await request.json()
-    except Exception:
-        return JSONResponse({"detail": "invalid_json"}, status_code=400)
+    data, err = await read_json_body(request)
+    if err is not None:
+        return err
     card = re.sub(r"[\s-]", "", str(data.get("card_number", "")))
     try:
         amount = int(data.get("amount", 0))
@@ -210,10 +226,9 @@ async def api_checkout(request: Request):
 
 @app.post("/api/register")
 async def api_register(request: Request):
-    try:
-        data = await request.json()
-    except Exception:
-        return JSONResponse({"detail": "invalid_json"}, status_code=400)
+    data, err = await read_json_body(request)
+    if err is not None:
+        return err
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
     name = str(data.get("display_name", "")).strip() or "テスト 会員"
@@ -235,10 +250,9 @@ _DUMMY_HASH = hash_password(secrets.token_hex(16))
 
 @app.post("/api/login")
 async def api_login(request: Request):
-    try:
-        data = await request.json()
-    except Exception:
-        return JSONResponse({"detail": "invalid_json"}, status_code=400)
+    data, err = await read_json_body(request)
+    if err is not None:
+        return err
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
     with db() as conn:
@@ -260,7 +274,7 @@ def api_me(authorization: str | None = Header(default=None)):
     with db() as conn:
         row = conn.execute(
             "SELECT m.member_id, m.email, m.display_name FROM lab_sessions s JOIN lab_members m USING (member_id) "
-            "WHERE s.token_hash = %s",
+            "WHERE s.token_hash = %s AND s.expires_at > now()",
             (token_digest(token),),
         ).fetchone()
     if not row:
@@ -295,11 +309,17 @@ async def admin_put_asset(name: str, request: Request, x_admin_token: str | None
     data = await request.body()
     if not data or len(data) > 256 * 1024:
         return JSONResponse({"detail": "invalid_asset_body"}, status_code=400)
-    # 正規の更新：承認済みハッシュを記録してから、一時ファイルを置き換える
+    # 正規の更新：ファイル置換・DB 承認更新・verified_asset 読み取りを直列化し、失敗時は一時ファイルを削除する
     fd, tmp = tempfile.mkstemp(dir=str(ASSET_DIR), prefix=".upload-")
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-    with db() as conn:
-        sri = approve_asset(conn, name, data, "admin_api")
-    os.replace(tmp, ASSET_DIR / name)
+    tmp_path = pathlib.Path(tmp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        with ASSET_LOCK:
+            with psycopg.connect(DATABASE_URL) as conn:
+                sri = approve_asset(conn, name, data, "admin_api")
+                os.replace(tmp_path, ASSET_DIR / name)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return {"status": "updated", "asset": name, "approved_sri": sri}

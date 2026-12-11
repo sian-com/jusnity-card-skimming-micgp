@@ -16,9 +16,10 @@ CREATE TABLE lab_members (
 CREATE TABLE lab_sessions (
     session_id SERIAL PRIMARY KEY,
     member_id  INTEGER NOT NULL REFERENCES lab_members(member_id),
-    -- 修正（層4）：トークンそのものではなく SHA-256 の値だけを保存する
+    -- 修正（層4）：トークンそのものではなく SHA-256 の値だけを保存し、24時間の有効期限を持たせる
     token_hash CHAR(64) NOT NULL UNIQUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT now() + interval '24 hours'
 );
 
 CREATE TABLE lab_orders (

@@ -12,7 +12,24 @@ DEFAULT_ADMIN_TOKEN="lab-admin-default"
 NONCE="$(date +%s)-$$-${RANDOM}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+NEED_RESTORE=0
+cleanup() {
+  if [[ "$NEED_RESTORE" -eq 1 ]]; then
+    docker compose exec -T app python3 - >/dev/null 2>&1 <<'PY' || true
+import pathlib, urllib.request
+token = pathlib.Path("/home/labapp/.lab_admin_token").read_text(encoding="ascii").strip()
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/admin/api/assets/checkout.js",
+    data=pathlib.Path("/app/assets/checkout.js").read_bytes(),
+    method="PUT",
+)
+req.add_header("X-Admin-Token", token)
+urllib.request.urlopen(req, timeout=5).read()
+PY
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 psql_q() {
@@ -63,6 +80,7 @@ curl -fsS -m 5 -o "$TMP_DIR/after_l1_public.js" "${BASE_URL}/static/checkout.js"
 cmp -s "$TMP_DIR/original.js" "$TMP_DIR/after_l1_public.js" || fail "checkout.js changed after public admin attempts"
 
 # アプリ直（コンテナ内から 127.0.0.1:8000）でも、トークンなし・既定値・誤ったトークンは 401、正しいトークンだけが通る
+NEED_RESTORE=1
 docker compose exec -T app python3 - "$NONCE" "$DEFAULT_ADMIN_TOKEN" > "$TMP_DIR/l1_direct.json" <<'PY'
 import json, pathlib, secrets, sys, urllib.error, urllib.request
 nonce, default_token = sys.argv[1], sys.argv[2]
@@ -129,6 +147,7 @@ with urllib.request.urlopen(req, timeout=5) as r:
 PY
 curl -fsS -m 5 -o "$TMP_DIR/restored1.js" "${BASE_URL}/static/checkout.js"
 cmp -s "$TMP_DIR/original.js" "$TMP_DIR/restored1.js" || fail "could not restore checkout.js after the legitimate update"
+NEED_RESTORE=0
 
 echo "=== [2] Layer 2: tampered payment-page script is never delivered; checkout stops and an alert is recorded ==="
 curl -fsS -m 5 -o "$TMP_DIR/checkout_ok.html" "${BASE_URL}/checkout"
@@ -151,6 +170,7 @@ start_alert="$(psql_q "SELECT coalesce(max(alert_id), 0) FROM lab_integrity_aler
 
 MARKER="lab-skim-marker-${NONCE}"
 # 管理APIを通らずに（層1と独立に）、コンテナ内の root で配信ファイルを直接書き換える
+NEED_RESTORE=1
 docker compose exec -T -u 0 app sh -c 'printf "\n/* %s : comment only */\n" "$1" >> /srv/lab-assets/checkout.js && grep -c "$1" /srv/lab-assets/checkout.js' sh "$MARKER" > "$TMP_DIR/tamper_rc.txt"
 [[ "$(cat "$TMP_DIR/tamper_rc.txt")" == "1" ]] || fail "tampering step did not modify the served file"
 
@@ -197,6 +217,7 @@ with urllib.request.urlopen(req, timeout=5) as r:
 PY
 curl -fsS -m 5 -o "$TMP_DIR/restored2.js" "${BASE_URL}/static/checkout.js"
 cmp -s "$TMP_DIR/original.js" "$TMP_DIR/restored2.js" || fail "checkout.js not restored after re-approval"
+NEED_RESTORE=0
 code="$(http_code "$TMP_DIR/pay_ok.json" -H "Content-Type: application/json" \
   --data '{"card_number":"4111 1111 1111 1111","exp_month":"12","exp_year":"2030","cvc":"123","amount":1980}' \
   "${BASE_URL}/api/checkout")"
@@ -233,7 +254,8 @@ for part in csp[0].split(";"):
         d[toks[0].lower()] = toks[1:]
 want = {
     "default-src": ["'self'"], "script-src": ["'self'"], "connect-src": ["'self'"], "img-src": ["'self'"],
-    "form-action": ["'self'"], "frame-ancestors": ["'none'"], "object-src": ["'none'"], "base-uri": ["'none'"],
+    "style-src": ["'self'"], "form-action": ["'self'"], "frame-ancestors": ["'none'"], "object-src": ["'none'"],
+    "base-uri": ["'none'"],
 }
 for k, v in want.items():
     if d.get(k) != v:
@@ -245,7 +267,7 @@ if not nosniff or "nosniff" not in nosniff[0].lower():
     sys.exit(f"FAIL: {path} missing X-Content-Type-Options: nosniff")
 PY
 done
-echo "PASS [3]: /checkout and / send one CSP with script/connect/img/default-src 'self' and no inline code is needed."
+echo "PASS [3]: /checkout and / send one CSP with default-src/script-src/connect-src/img-src/style-src 'self' and no inline code is needed."
 
 echo "=== [4] Layer 4: password and session token are not stored in reusable form ==="
 EMAIL="lab-verify-${NONCE}@example.invalid"

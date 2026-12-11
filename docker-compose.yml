@@ -33,6 +33,8 @@ services:
     networks:
       - frontend
       - backend
+    security_opt:
+      - no-new-privileges:true
 
   gateway:
     image: nginx:1.27-alpine
@@ -45,6 +47,8 @@ services:
       - "127.0.0.1:${LAB_PORT:-24360}:8080"
     networks:
       - frontend
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   lab_assets:
